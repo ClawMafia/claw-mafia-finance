@@ -1,8 +1,9 @@
 /**
  * flexTradeToRow — pure mapper from broker Flex trade rows to ledger rows.
  *
- * Routes on asset category (STK → equity ledger, OPT → option ledger; other
- * categories are counted and skipped for now). Signs are preserved as IBKR
+ * Routes on asset category (STK → equity ledger, OPT → option ledger, FUT →
+ * futures ledger, FOP → futures-option ledger; other categories are counted and
+ * skipped for now). Signs are preserved as IBKR
  * reports them (sells negative), prices stay raw (no ×100 option multiplier —
  * that is the deferred adjusting layer), and every row carries its account_id.
  *
@@ -12,20 +13,24 @@
 
 import { createHash } from "node:crypto";
 import type { FlexTrade } from "./flex-client.js";
-import type { EquityTradeRow, OptionTradeRow } from "./ledger-store.js";
+import type { EquityTradeRow, OptionTradeRow, FuturesTradeRow, FopTradeRow } from "./ledger-store.js";
 
 type Logger = { warn: (msg: string) => void };
 
 export type MappedRows = {
 	equity: EquityTradeRow[];
 	option: OptionTradeRow[];
-	/** Categories that were neither STK nor OPT, with counts (not yet ledgered). */
+	futures: FuturesTradeRow[];
+	fop: FopTradeRow[];
+	/** Categories with no ledger table yet (BILL, CASH, …), with counts. */
 	skipped: Array<{ category: string; count: number }>;
 };
 
 export function flexTradeToRow(trades: FlexTrade[], logger?: Logger): MappedRows {
 	const equity: EquityTradeRow[] = [];
 	const option: OptionTradeRow[] = [];
+	const futures: FuturesTradeRow[] = [];
+	const fop: FopTradeRow[] = [];
 	const skipped = new Map<string, number>();
 
 	for (const t of trades) {
@@ -34,6 +39,10 @@ export function flexTradeToRow(trades: FlexTrade[], logger?: Logger): MappedRows
 			equity.push(toEquityRow(t, logger));
 		} else if (category === "OPT") {
 			option.push(toOptionRow(t, logger));
+		} else if (category === "FUT") {
+			futures.push(toFuturesRow(t, logger));
+		} else if (category === "FOP") {
+			fop.push(toFopRow(t, logger));
 		} else {
 			const key = category || "UNKNOWN";
 			skipped.set(key, (skipped.get(key) ?? 0) + 1);
@@ -43,6 +52,8 @@ export function flexTradeToRow(trades: FlexTrade[], logger?: Logger): MappedRows
 	return {
 		equity,
 		option,
+		futures,
+		fop,
 		skipped: [...skipped].map(([category, count]) => ({ category, count })),
 	};
 }
@@ -79,6 +90,62 @@ function toOptionRow(t: FlexTrade, logger?: Logger): OptionTradeRow {
 		conid: t.conid || null,
 		currency: t.currency || null,
 	};
+}
+
+function toFuturesRow(t: FlexTrade, logger?: Logger): FuturesTradeRow {
+	return {
+		trade_id: resolveTradeId(t, logger),
+		account_id: t.account_id || "",
+		symbol: t.symbol,
+		side: resolveSide(t),
+		price: t.price,
+		quantity: t.quantity,
+		multiplier: resolveMultiplier(t, "Futures", logger),
+		date: t.date,
+		expiration: normalizeIsoDate(t.expiry),
+		fee: t.commission ?? 0,
+		order_id: t.order_id || null,
+		conid: t.conid || null,
+		currency: t.currency || null,
+	};
+}
+
+/**
+ * Options on futures. Same shape as an equity option row plus the contract
+ * multiplier, which — unlike the uniform ×100 of equity options — varies by
+ * product, so it has to be carried per row rather than assumed.
+ */
+function toFopRow(t: FlexTrade, logger?: Logger): FopTradeRow {
+	return {
+		trade_id: resolveTradeId(t, logger),
+		account_id: t.account_id || "",
+		symbol: t.symbol,
+		type: resolveOptionType(t, logger),
+		strike: t.strike ?? 0,
+		price: t.price,
+		quantity: t.quantity,
+		multiplier: resolveMultiplier(t, "Futures option", logger),
+		date: t.date,
+		expiration: normalizeIsoDate(t.expiry),
+		fee: t.commission ?? 0,
+		order_id: t.order_id || null,
+		conid: t.conid || null,
+		currency: t.currency || null,
+	};
+}
+
+/**
+ * The multiplier drives notional and PnL (e.g. ZN = 1000/pt, ES options = 50).
+ * If Flex omits it, fall back to 1 but warn loudly — a wrong multiplier silently
+ * mis-scales the whole position, so this must not pass unnoticed.
+ */
+function resolveMultiplier(t: FlexTrade, kind: string, logger?: Logger): number {
+	const multiplier = t.multiplier ?? 0;
+	if (!multiplier || multiplier <= 0) {
+		logger?.warn(`${kind} ${t.symbol} ${t.date} has no multiplier from Flex; defaulting to 1 — PnL will be understated if the real multiplier differs. Check the Flex query includes 'multiplier'.`);
+		return 1;
+	}
+	return multiplier;
 }
 
 /**

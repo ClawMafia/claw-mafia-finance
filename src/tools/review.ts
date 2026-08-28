@@ -16,7 +16,7 @@ export function registerReviewTools(api: OpenClawPluginApi, ctx: PluginContext) 
 			label: "Record Fills into Ledger",
 			description:
 				"Reconcile broker fills into the ledger database. Pulls the full trade " +
-				"history from the IBKR Flex Web Service, maps each fill to an equity/option " +
+				"history from the IBKR Flex Web Service, maps each fill to an equity/option/futures/futures-option " +
 				"ledger row, and upserts keyed by broker trade_id (idempotent — safe to " +
 				"re-run). Returns how many rows were inserted vs. already present.",
 			parameters: {
@@ -54,11 +54,19 @@ export function registerReviewTools(api: OpenClawPluginApi, ctx: PluginContext) 
 					if (ctx.store.upsertOptionTrade(row).inserted) inserted++;
 					else skipped++;
 				}
+				for (const row of mapped.futures) {
+					if (ctx.store.upsertFuturesTrade(row).inserted) inserted++;
+					else skipped++;
+				}
+				for (const row of mapped.fop) {
+					if (ctx.store.upsertFopTrade(row).inserted) inserted++;
+					else skipped++;
+				}
 
 				return jsonResult({
 					inserted,
 					skipped,
-					total: mapped.equity.length + mapped.option.length,
+					total: mapped.equity.length + mapped.option.length + mapped.futures.length + mapped.fop.length,
 					skipped_categories: mapped.skipped,
 					source: "ibkr-flex",
 				});
@@ -114,7 +122,7 @@ export function registerReviewTools(api: OpenClawPluginApi, ctx: PluginContext) 
 			description:
 				"Read the derived positions view from the ledger database: per (account, " +
 				"symbol) position, book value, avg cost, mark-to-market, premium, carry, and " +
-				"total return. Recomputed from the equity/option/cashflow ledgers + latest marks.",
+				"total return. Recomputed from the equity/option/futures/FOP/cashflow ledgers + latest marks.",
 			parameters: {
 				type: "object",
 				properties: {
@@ -155,30 +163,49 @@ export function registerReviewTools(api: OpenClawPluginApi, ctx: PluginContext) 
 			},
 			async execute(_toolCallId: string, params: Record<string, unknown>) {
 				const requested = params.symbols as string[] | undefined;
-				const targets = requested?.length
-					? requested.map((symbol) => ({ symbol, currency: null as string | null }))
-					: ctx.store.getSymbols();
+				// The subset param filters the ledger rather than replacing it:
+				// marking something the ledger does not hold is pointless (the
+				// positions view would never read it) and a raw symbol carries no
+				// conid, which is what non-equities need to be quotable at all.
+				const all = ctx.store.getMarkTargets();
+				const targets = requested?.length ? all.filter((t) => requested.includes(t.symbol)) : all;
 				const asof = new Date().toISOString();
-				const updated: Array<{ symbol: string; price: number }> = [];
-				const missed: string[] = [];
+				const updated: Array<{ symbol: string; conid: string | null; price: number }> = [];
+				const missed: Array<{ symbol: string; sec_type: string; reason: string }> = [];
 
-				for (const { symbol, currency } of targets) {
+				for (const target of targets) {
+					const { symbol, conid, sec_type } = target;
 					try {
-						const snap = await ctx.ibkr.getSnapshot(symbol, currency ?? "USD");
+						const snap = await ctx.ibkr.getSnapshot(target);
 						const mid = snap.bid && snap.ask ? (snap.bid + snap.ask) / 2 : undefined;
 						const price = snap.last ?? snap.close ?? mid ?? snap.open;
 						if (typeof price === "number" && price > 0) {
-							ctx.store.upsertMarketPrice(symbol, price, asof);
-							updated.push({ symbol, price });
+							ctx.store.upsertMarketPrice(symbol, price, asof, conid);
+							updated.push({ symbol, conid, price });
 						} else {
-							missed.push(symbol);
+							missed.push({
+								symbol,
+								sec_type,
+								reason: !conid && sec_type !== "STK"
+									? "no conid in the ledger — a non-equity contract cannot be identified without one"
+									: "no quote returned (market closed, or no data entitlement for this contract)",
+							});
 						}
-					} catch {
-						missed.push(symbol);
+					} catch (err) {
+						missed.push({ symbol, sec_type, reason: (err as Error).message });
 					}
 				}
 
-				return jsonResult({ updated, missed, count: updated.length, asof });
+				return jsonResult({
+					updated,
+					missed,
+					count: updated.length,
+					asof,
+					// Marks land on OPT/FOP rows too, but the positions view only
+					// carries STK and FUT position lines today, so only those show
+					// a mark_to_market. Surfaced so the gap is not mistaken for a bug.
+					note: "positions book reflects marks for STK and FUT rows; option legs contribute fees only",
+				});
 			},
 		},
 		{ optional: true },

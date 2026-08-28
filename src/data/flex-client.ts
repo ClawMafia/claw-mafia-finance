@@ -49,6 +49,8 @@ export type FlexTrade = {
 	strike: number | null;
 	/** Options/futures expiry (raw IBKR value). Empty for equities. */
 	expiry: string;
+	/** Contract multiplier (futures / futures-options). null for equities. */
+	multiplier: number | null;
 	conid: string;
 	trade_id: string;
 	order_id: string;
@@ -240,6 +242,7 @@ function normalizeTrade(a: Record<string, string>): FlexTrade {
 		put_call: pick(a, "putCall") ?? "",
 		strike: num(pick(a, "strike")),
 		expiry: pick(a, "expiry", "lastTradeDate") ?? "",
+		multiplier: num(pick(a, "multiplier")),
 		conid: pick(a, "conid") ?? "",
 		trade_id: pick(a, "tradeID", "tradeId") ?? "",
 		order_id: pick(a, "ibOrderID", "orderID", "ibExecID") ?? "",
