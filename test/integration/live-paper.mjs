@@ -44,12 +44,13 @@ const logger = { info: (m) => log(`  [info] ${m}`), warn: (m) => log(`  [warn] $
 
 async function refreshMarks(store, ibkr, syms) {
 	let marked = 0;
-	for (const { symbol, currency } of syms) {
+	for (const target of syms) {
+		const { symbol, conid } = target;
 		try {
-			const snap = await ibkr.getSnapshot(symbol, currency || "USD");
+			const snap = await ibkr.getSnapshot(target);
 			const price = snap.last ?? snap.close ?? (snap.bid && snap.ask ? (snap.bid + snap.ask) / 2 : undefined) ?? snap.open;
 			if (typeof price === "number" && price > 0) {
-				store.upsertMarketPrice(symbol, price, new Date().toISOString());
+				store.upsertMarketPrice(symbol, price, new Date().toISOString(), conid);
 				marked++;
 				log(`    ${symbol}: ${price}`);
 			} else {
@@ -170,8 +171,8 @@ async function main() {
 	}
 
 	hr("B2. REFRESH MARKS (real quotes → market_prices)");
-	const marked = await refreshMarks(store, ibkr, store.getSymbols());
-	log(`  marks written: ${marked}/${store.getSymbols().length}`);
+	const marked = await refreshMarks(store, ibkr, store.getMarkTargets());
+	log(`  marks written: ${marked}/${store.getMarkTargets().length}`);
 
 	hr("B3. POSITIONS BOOK (derived view, with reasoning)");
 	printBook(store, acct);
