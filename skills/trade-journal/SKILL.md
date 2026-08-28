@@ -44,14 +44,16 @@ them if the convention is ever ambiguous:
 
 ## The data model (what you're writing into)
 
-Four datasets in the ledger DB (see the Data Schema doc for full fields):
+Six datasets in the ledger DB (see the Data Schema doc for full fields):
 
 | Table | One row per | Key |
 |---|---|---|
 | `equity_trades` | equity execution | `trade_id` (PK) |
 | `option_trades` | option execution | `trade_id` (PK) |
+| `futures_trades` | futures execution (multiplier-scaled MTM) | `trade_id` (PK) |
+| `fop_trades` | futures-option execution (per-contract multiplier; fees only, like `option_trades`) | `trade_id` (PK) |
 | `cashflow` | non-trade cash event (premium, dividend, coupon, interest, roll, fee) | `id` (PK) |
-| `positions` (VIEW) | open symbol — **derived**, never written by hand | `symbol` |
+| `positions` (VIEW) | open contract — **derived**, never written by hand | `(account_id, symbol, conid)` |
 
 Sign conventions (memorize these):
 
@@ -79,6 +81,7 @@ scripts:
 | **`ibkr_record_fills`** | **Reconcile** Flex fills into the ledger DB (upsert on `trade_id`). Idempotent — safe to re-run. |
 | **`attach_reasoning`** | Write the *why* into a trade row's `reasoning` column, keyed by `trade_id`. |
 | **`ibkr_get_positions_book`** | Read the derived `positions` view from the ledger DB. |
+| **`ibkr_refresh_marks`** | Quote every instrument the ledger holds and write `market_prices`, so the book shows MTM. Requests are keyed on **conid**, which is what makes futures and options quotable at all — a bare symbol only resolves for equities. Marks are stored per `(conid, symbol)`, so two expiries of one futures product do not overwrite each other. |
 
 > [!note] Same-day vs lifetime
 > Right after a fill, `ibkr_get_recent_executions` is fastest (socket, instant).

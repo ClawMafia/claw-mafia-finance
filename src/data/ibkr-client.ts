@@ -6,6 +6,9 @@
  * on the configured host:port (default localhost:4000).
  */
 import { IBApi, EventName, Contract, Order, OrderAction, OrderType, TimeInForce, SecType, BarSizeSetting, WhatToShow, Execution, CommissionReport } from "@stoqey/ib";
+import { buildQuoteContract, type QuoteTarget } from "./quote-contract.js";
+
+export { buildQuoteContract, type QuoteTarget };
 
 type Logger = { info: (msg: string) => void; warn: (msg: string) => void; error: (msg: string) => void };
 
@@ -57,6 +60,8 @@ export type IBKRExecution = {
 export class IBKRClient {
 	private api: IBApi;
 	private connected = false;
+	/** conId → routing exchange. Contract metadata never changes, so cache forever. */
+	private exchangeCache = new Map<number, string | null>();
 	private nextOrderId = 0;
 	private connectPromise: Promise<void> | null = null;
 
@@ -79,6 +84,14 @@ export class IBKRClient {
 		this.api.on(EventName.error, (err: Error, code: number, reqId: number) => {
 			// Filter out informational messages (data farm connections)
 			if (code === 2104 || code === 2106 || code === 2158) return;
+			// 10167 is not a failure: it is IBKR announcing that it served delayed
+			// data instead of live. That is the expected mode on paper (see the
+			// reqMarketDataType(3) call below), and it fires once per quote — at
+			// error level it would bury real problems under refresh-sweep noise.
+			if (code === 10167) {
+				this.logger.info(`IBKR serving delayed market data (reqId=${reqId}); no live subscription for this contract.`);
+				return;
+			}
 			this.logger.error(`IBKR error [code=${code}, reqId=${reqId}]: ${err.message}`);
 		});
 	}
@@ -207,14 +220,35 @@ export class IBKRClient {
 
 	// ── Market Data (Snapshot) ──
 
-	async getSnapshot(symbol: string, currency = "USD"): Promise<Record<string, number>> {
+	/**
+	 * Quote one instrument. Accepts a bare symbol (treated as a US-listed stock,
+	 * the historical behaviour) or a full target carrying the conid + asset class
+	 * the ledger recorded — which is the only way anything other than a stock can
+	 * be quoted, see buildQuoteContract.
+	 *
+	 * Resolves to `{}` when the instrument cannot be quoted (unresolvable
+	 * contract, no market data, market closed). Callers treat an empty result as
+	 * "no mark available" rather than an error, so a single dead symbol never
+	 * fails a whole refresh sweep.
+	 */
+	async getSnapshot(target: string | QuoteTarget, currency = "USD"): Promise<Record<string, number>> {
+		const spec: QuoteTarget = typeof target === "string" ? { symbol: target, currency } : target;
+		const base = buildQuoteContract(spec);
+		if (!base) {
+			this.logger.warn(
+				`Cannot quote ${spec.symbol}: a ${spec.sec_type} contract needs a conid (the ledger has none for this row) — ` +
+				`re-run ibkr_record_fills against a Flex query that includes 'conid'.`,
+			);
+			return {};
+		}
+
 		await this.ensureConnected();
-		const contract: Contract = {
-			symbol,
-			secType: SecType.STK,
-			exchange: "SMART",
-			currency,
-		};
+		// A conid identifies the contract, but TWS still wants to know which venue
+		// to quote from. Resolve it once per conid and cache — contract metadata
+		// is immutable, so this costs one extra round trip per instrument, ever.
+		const contract = base.conId && !base.exchange
+			? { ...base, exchange: (await this.resolveExchange(base.conId)) ?? undefined }
+			: base;
 
 		return new Promise((resolve) => {
 			const reqId = this.nextReqId();
@@ -229,8 +263,10 @@ export class IBKRClient {
 				if (id !== reqId) return;
 				if (tickNames[tickType] && price > 0) prices[tickNames[tickType]] = price;
 			};
+			let completed = false;
 			const onEnd = (id: number) => {
 				if (id !== reqId) return;
+				completed = true;
 				done();
 			};
 			const done = () => {
@@ -239,7 +275,12 @@ export class IBKRClient {
 				clearTimeout(timeout);
 				this.api.removeListener(EventName.tickPrice, onTick);
 				this.api.removeListener(EventName.tickSnapshotEnd, onEnd);
-				try { this.api.cancelMktData(reqId); } catch { /* ignore */ }
+				// A snapshot that reached tickSnapshotEnd has already been torn down
+				// on IBKR's side; cancelling it then just earns an error 300 ("can't
+				// find EId") on every refresh. Only cancel the ones we abandoned.
+				if (!completed) {
+					try { this.api.cancelMktData(reqId); } catch { /* ignore */ }
+				}
 				resolve(prices); // Return whatever we have (snapshot intentionally never rejects)
 			};
 			const timeout = setTimeout(done, 8_000);
@@ -248,6 +289,51 @@ export class IBKRClient {
 			this.api.on(EventName.tickSnapshotEnd, onEnd);
 			this.api.reqMktData(reqId, contract, "", true, false);
 		});
+	}
+
+	/**
+	 * Ask IBKR which venue a conid trades on (CBOT for ZN, NASDAQ for AAPL, …).
+	 * Cached per conid, including negative results, so a contract TWS cannot
+	 * resolve is not re-requested on every refresh sweep. Never throws: an
+	 * unresolved exchange just means the quote request goes out without one.
+	 */
+	private async resolveExchange(conId: number): Promise<string | null> {
+		const cached = this.exchangeCache.get(conId);
+		if (cached !== undefined) return cached;
+		await this.ensureConnected();
+
+		const exchange = await new Promise<string | null>((resolve) => {
+			const reqId = this.nextReqId();
+			let found: string | null = null;
+			let settled = false;
+
+			const onDetails = (id: number, details: { contract?: Contract }) => {
+				if (id !== reqId || found) return;
+				found = details?.contract?.exchange ?? details?.contract?.primaryExch ?? null;
+			};
+			const onEnd = (id: number) => {
+				if (id === reqId) done();
+			};
+			const done = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timeout);
+				this.api.removeListener(EventName.contractDetails, onDetails);
+				this.api.removeListener(EventName.contractDetailsEnd, onEnd);
+				resolve(found);
+			};
+			const timeout = setTimeout(done, 8_000);
+
+			this.api.on(EventName.contractDetails, onDetails);
+			this.api.on(EventName.contractDetailsEnd, onEnd);
+			this.api.reqContractDetails(reqId, { conId });
+		});
+
+		this.exchangeCache.set(conId, exchange);
+		if (!exchange) {
+			this.logger.warn(`No contract details for conid ${conId}; quoting without an exchange (TWS may reject).`);
+		}
+		return exchange;
 	}
 
 	// ── Historical Data ──
